@@ -658,7 +658,7 @@ impl CliDesign {
             };
             mark("parasitics");
             let mut env = sdc_env(&s, &libs, &netlist)?;
-            env.constants = constants;
+            env.constants = constants.into();
             let mpins = master_pins(&self.db)?;
             let mut g = vyges_rsz::repair_design::timer_graph(&libs, 0, &netlist, &env, &mpins).map_err(|e| e.message().to_string())?;
             mark("graph");
@@ -820,7 +820,7 @@ impl CliDesign {
         vyges_rsz::stage("rcn_constants_check");
         let constants = constants_by_name(constant_values);
         let mut env = sdc_env(s, &libs, &netlist).map_err(refused)?;
-        env.constants = constants.clone();
+        env.constants = constants.clone().into();
         let mpins = master_pins(&self.db).map_err(refused)?;
         let info = net_info(&self.db, &netlist).map_err(refused)?;
         let estimating = !no_signal_cap(&self.db, &rc);
