@@ -501,8 +501,11 @@ pub fn create(log: &mut Log, d: &dyn CharDesign, s: &Setup) -> Res<(Lut, Vec<Res
                     p.pi = Some(PiElmore { c2: base.c2, rpi: base.rpi, c1: base.c1 + load, elmore: vec![(1, base.rpi * (base.c1 + base.c2 + load))] });
                     let mut dirty = vec![last_drvr];
                     for &slew in &s.slews {
-                        // `setAnnotatedSlew` on the input port's vertex, both transitions.
-                        g.slew_annotated.insert(in_v, slew);
+                        // `setAnnotatedSlew` on the input port in the characterization mode, both
+                        // transitions and both min and max (annotations are per mode, per
+                        // transition and min/max since the b6cfa691 pin's OpenSTA; the
+                        // characterization timer has one scene, so its mode is its scene).
+                        g.slew_annotated.insert(in_v, vyges_sta::graph::slew_annotation(&[0, 1], &[0, 1], slew));
                         dirty.push(in_v);
                         if timed {
                             update_incremental(&mut g, &paras, &order, &index, &dirty)?;
