@@ -753,7 +753,13 @@ impl CliDesign {
             design_max_fanout: s.max_fanout.map(|v| v as f32),
             design_max_capacitance: s.max_capacitance.map(|v| vyges_rsz::timing::user_cap_to_sta(v, lib0.cap_scale)),
             port_max_capacitance: sdc_port_cap_limits(s, lib0.cap_scale),
+            clock_slew_limits: Default::default(),
         };
+        // A clock-scoped set_max_transition (`clockSlewLimit`, read by `repairNet`) is modelled
+        // for repair_timing only, as the resizer's own repair_clock_nets refuses it.
+        if s.max_transition_objects.iter().any(|d| d.objects.accessor == "get_clocks") {
+            return vyges_cts::log::refuse("repair_clock_nets: set_max_transition on clocks is not modelled");
+        }
         let masters = rsz_masters(&self.db)?;
         let mut dont_use = self.set_dont_use.clone();
         for lib in &self.libs {
