@@ -309,8 +309,10 @@ pub struct HTree<'a> {
     pub tree_type: TreeType,
     sink_region: Region,
     pub topology: Vec<Level>,
-    /// `mapLocationToSink_` (exact keys).
-    map_location_to_sink: HashMap<(u64, u64), InstRef>,
+    /// `mapLocationToSink_` (exact keys): EVERY sink and sink buffer at a location, in the order
+    /// added. Two clock pins can share a location (registers placed on top of each other), and
+    /// each must still be connected (OpenROAD #12351, in the b6cfa691 pin; one per key before).
+    map_location_to_sink: HashMap<(u64, u64), Vec<InstRef>>,
     top_level_sinks_clustered: Vec<(f32, f32)>,
     wire_segment_unit: i32,
     min_input_cap: u32,
@@ -327,6 +329,9 @@ pub struct HTree<'a> {
     pub second_level_sink_drivers: Vec<usize>,
     pub top_buffer_name: String,
 }
+
+/// A level's sink locations (in units, as floats) and the instances parallel to them.
+type SinkPoints = (Vec<(f32, f32)>, Vec<InstRef>);
 
 /// The min-clustering thresholds (`min_clustering_sinks_`, `min_clustering_macro_sinks_`).
 const MIN_CLUSTERING_SINKS: usize = 200;
@@ -606,7 +611,7 @@ impl<'a> HTree<'a> {
             self.sink_region = Region::from_corners(f64::from(x0) * f, f64::from(y0) * f, f64::from(x0 + w) * f, f64::from(y0 + h) * f);
         } else {
             if self.top_level_sinks_clustered.len() > 400 && self.o.sink_clustering_levels > 0 {
-                let (locs, insts) = self.init_second_level_sinks();
+                let (locs, insts) = self.init_second_level_sinks(log)?;
                 let size = f64::from(cluster_size).sqrt().ceil() as u32;
                 self.pre_sink_clustering(log, &locs, &insts, max_diameter * 4.0, size, true)?;
             }
@@ -635,16 +640,21 @@ impl<'a> HTree<'a> {
         (locs, (0..self.clock.sinks.len()).map(InstRef::Sink).collect())
     }
 
-    /// `initSecondLevelSinks`: the first level's cluster buffers, by their locations.
-    fn init_second_level_sinks(&self) -> (Vec<(f32, f32)>, Vec<InstRef>) {
+    /// `initSecondLevelSinks`: the first level's cluster buffers, by their locations (the first
+    /// held there: a sink buffer's location is unique, the legalizer resolves collisions). A
+    /// location holding nothing stops with CTS-0079 (OpenROAD #12351, in the b6cfa691 pin).
+    fn init_second_level_sinks(&self, log: &mut Log) -> Res<SinkPoints> {
         let mut locs = Vec::new();
         let mut insts = Vec::new();
         for &(x, y) in &self.top_level_sinks_clustered {
             locs.push((x, y));
-            let k = P::new(f64::from(x), f64::from(y)).key();
-            insts.push(*self.map_location_to_sink.get(&k).expect("a clustered location maps to its buffer"));
+            let at = P::new(f64::from(x), f64::from(y));
+            let Some(&first) = self.map_location_to_sink.get(&at.key()).and_then(|v| v.first()) else {
+                return log.error("CTS", 79, format!("No sink at clustered location {}.", fmt_p(at)));
+            };
+            insts.push(first);
         }
-        (locs, insts)
+        Ok((locs, insts))
     }
 
     /// `preSinkClustering`: (first level) every sink mapped by its location; without clustering the
@@ -661,8 +671,8 @@ impl<'a> HTree<'a> {
             let u = self.wire_segment_unit as f32;
             for (i, s) in self.clock.sinks.iter().enumerate() {
                 let norm = P::new(f64::from(s.x as f32 / u), f64::from(s.y as f32 / u));
-                // A later sink at the same location replaces an earlier one.
-                self.map_location_to_sink.insert(norm.key(), InstRef::Sink(i));
+                // Every sink at a location is kept, in add order (#12351).
+                self.map_location_to_sink.entry(norm.key()).or_default().push(InstRef::Sink(i));
                 if !fuzzy_equal(s.insertion_delay, 0.0, 1e-6) {
                     return refuse("a sink with insertion delay is not modelled");
                 }
@@ -708,14 +718,9 @@ impl<'a> HTree<'a> {
         let solution = matching.solution().to_vec();
         for cluster in &solution {
             if !cluster.is_empty() {
-                let mut members: Vec<InstRef> = Vec::new();
-                for &pi in cluster {
-                    let (px, py) = (f64::from(points[pi as usize].0), f64::from(points[pi as usize].1));
-                    let Some(&m) = self.map_location_to_sink.get(&P::new(px, py).key()) else {
-                        return log.error("CTS", 79, "Sink not found.");
-                    };
-                    members.push(m);
-                }
+                // Each member is taken by its index in the instances parallel to the points, not
+                // looked up by its location, which it may share with another sink (#12351).
+                let members: Vec<InstRef> = cluster.iter().map(|&pi| insts[pi as usize]).collect();
                 let member_points: Vec<(f32, f32)> = cluster.iter().map(|&pi| points[pi as usize]).collect();
                 let (cx, cy) = cluster_center(&member_points);
                 let center = P::new(f64::from(cx), f64::from(cy));
@@ -741,7 +746,7 @@ impl<'a> HTree<'a> {
                 }
                 let point = (at.x as f32, at.y as f32);
                 new_locations.push(point);
-                self.map_location_to_sink.insert(P::new(f64::from(point.0), f64::from(point.1)).key(), InstRef::Buffer(b));
+                self.map_location_to_sink.entry(P::new(f64::from(point.0), f64::from(point.1)).key()).or_default().push(InstRef::Buffer(b));
             }
             cluster_count += 1;
         }
@@ -1371,20 +1376,45 @@ impl<'a> HTree<'a> {
             }
         }
 
+        let num_sinks = self.connect_leaf_sinks(log)?;
+        log.info("CTS", 35, format!(" Number of sinks covered: {num_sinks}."));
+        self.check_every_sink_connected(log)
+    }
+
+    /// The leaf level of `createClockSubNets`: each branch's sink locations onto its driving
+    /// subnet. Sinks that share a location appear once each among the branches' locations, and
+    /// each appearance connects the NEXT sink held there; one more appearance than sinks (or none
+    /// held) is CTS-0080 (OpenROAD #12351, in the b6cfa691 pin).
+    fn connect_leaf_sinks(&mut self, log: &mut Log) -> Res<u32> {
         let mut num_sinks = 0u32;
+        let mut num_connected_at: HashMap<(u64, u64), usize> = HashMap::new();
         let leaf = self.topology.last().expect("a level").clone();
         for idx in 0..leaf.points.len() {
             let Some(sub_net) = leaf.driving[idx] else { continue };
             self.clock.subnets[sub_net].leaf = true;
             for loc in &leaf.sinks[idx] {
-                let Some(&sink) = self.map_location_to_sink.get(&loc.key()) else {
+                let n = num_connected_at.entry(loc.key()).or_default();
+                let Some(&sink) = self.map_location_to_sink.get(&loc.key()).and_then(|v| v.get(*n)) else {
                     return log.error("CTS", 80, "Sink not found.");
                 };
+                *n += 1;
                 self.clock.subnets[sub_net].insts.push(sink);
                 num_sinks += 1;
             }
         }
-        log.info("CTS", 35, format!(" Number of sinks covered: {num_sinks}."));
+        Ok(num_sinks)
+    }
+
+    /// The end of `createClockSubNets`: writing the tree takes every sink off the clock net and
+    /// connects only the subnets' sinks, so a sink in no subnet is an error, CTS-0138, naming the
+    /// count and the first such sink in the clock's sink order (OpenROAD #12351, in the b6cfa691
+    /// pin; before it such a sink was left on no net, silently).
+    fn check_every_sink_connected(&self, log: &mut Log) -> Res<()> {
+        let connected: HashSet<InstRef> = self.clock.subnets.iter().flat_map(|n| n.insts.iter().copied()).collect();
+        let left_out: Vec<usize> = (0..self.clock.sinks.len()).filter(|&i| !connected.contains(&InstRef::Sink(i))).collect();
+        if let Some(&first) = left_out.first() {
+            return log.error("CTS", 138, format!("{} of the {} sinks of clock net {} are not in the clock tree, {} among them.", left_out.len(), self.clock.sinks.len(), self.clock.name, self.clock.sinks[first].name));
+        }
         Ok(())
     }
 
@@ -1434,7 +1464,7 @@ struct LegalizerView<'a> {
     blockages: &'a [(i32, i32, i32, i32)],
     master_size: &'a HashMap<String, (i32, i32)>,
     occupied: &'a HashSet<(u64, u64)>,
-    map_location_to_sink: &'a HashMap<(u64, u64), InstRef>,
+    map_location_to_sink: &'a HashMap<(u64, u64), Vec<InstRef>>,
 }
 
 impl LegalizerView<'_> {
@@ -1534,7 +1564,7 @@ pub struct Legalizer {
 impl Legalizer {
     /// `HTreeBuilder::legalizeOneBuffer` on the kept state (nothing committed).
     pub fn legalize_one_buffer(&self, loc: P, buffer: &str) -> P {
-        let map: HashMap<(u64, u64), InstRef> = self.map_location_to_sink.iter().map(|k| (*k, InstRef::Sink(0))).collect();
+        let map: HashMap<(u64, u64), Vec<InstRef>> = self.map_location_to_sink.iter().map(|k| (*k, vec![InstRef::Sink(0)])).collect();
         let v = LegalizerView { obstruction_aware: self.obstruction_aware, length_unit: self.length_unit, wire_segment_unit: self.wire_segment_unit, blockages: &self.blockages, master_size: &self.master_size, occupied: &self.occupied, map_location_to_sink: &map };
         let legal = v.tree_legalize_one_buffer(loc, buffer);
         v.resolve_location_collision(legal)
@@ -1826,6 +1856,7 @@ pub fn create_fake_entries(log: &mut Log, lut: &mut Lut, length: u32, fake_lengt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log::Stop;
 
     /// Rule (`preSinkClustering`): the centre is the float sum of the members divided by their
     /// count as a float (not a running mean).
@@ -1905,6 +1936,129 @@ mod tests {
         assert!(lut.segments[2].buffer_locations.is_empty());
         assert_eq!(lut.segments[3].buffer_locations, [0.5]);
         assert_eq!(lut.key_to_segments[&Lut::key(1, 1, 1)], [2, 3]);
+    }
+
+    fn sink(name: &str, x: i32, y: i32) -> ClockInst {
+        ClockInst { name: name.into(), master: String::new(), x, y, insertion_delay: 0.0, input_cap: 0.0 }
+    }
+
+    /// Rule (`preSinkClustering`, OpenROAD #12351): the location map keeps EVERY sink at a
+    /// location, in add order; one sharing an earlier sink's location no longer replaces it.
+    #[test]
+    fn a_shared_location_keeps_every_sink_in_add_order() {
+        let mut lut = Lut::default();
+        let o = test_options();
+        let d = HDesign { core: (0, 0, 1000, 1000), blockages: Vec::new(), master_size: HashMap::new() };
+        let mut clock = Clock::new("clk");
+        clock.sinks.extend([sink("a", 100, 200), sink("b", 300, 400), sink("a_twin", 100, 200)]);
+        let mut t = HTree::new(&o, &d, &mut lut, clock, TreeType::Regular);
+        t.wire_segment_unit = 10;
+        let (pts, insts) = t.init_top_level_sinks();
+        t.pre_sink_clustering(&mut Log::default(), &pts, &insts, 1.0, 30, false).unwrap();
+        assert_eq!(t.map_location_to_sink[&P::new(10.0, 20.0).key()], [InstRef::Sink(0), InstRef::Sink(2)]);
+        assert_eq!(t.map_location_to_sink[&P::new(30.0, 40.0).key()], [InstRef::Sink(1)]);
+    }
+
+    /// Rule (`createClockSubNets` leaf level, OpenROAD #12351): each appearance of a shared
+    /// location among the branches' sinks connects the NEXT sink held there; an appearance with
+    /// none left is CTS-0080.
+    #[test]
+    fn each_appearance_of_a_shared_location_connects_the_next_sink() {
+        let mut lut = Lut::default();
+        let o = test_options();
+        let d = HDesign { core: (0, 0, 1000, 1000), blockages: Vec::new(), master_size: HashMap::new() };
+        let mut clock = Clock::new("clk");
+        clock.sinks.extend([sink("a", 100, 200), sink("b", 300, 400), sink("a_twin", 100, 200)]);
+        let mut t = HTree::new(&o, &d, &mut lut, clock, TreeType::Regular);
+        t.wire_segment_unit = 10;
+        let (pts, insts) = t.init_top_level_sinks();
+        t.pre_sink_clustering(&mut Log::default(), &pts, &insts, 1.0, 30, false).unwrap();
+        let (n0, n1) = (t.clock.add_sub_net("n0"), t.clock.add_sub_net("n1"));
+        let mut level = Level::new(1.0);
+        let (s, x) = (P::new(10.0, 20.0), P::new(30.0, 40.0));
+        for (p, sinks, net) in [(P::new(0.0, 0.0), vec![s, x], n0), (P::new(5.0, 5.0), vec![s], n1)] {
+            let i = level.add_branching_point(p, NO_PARENT);
+            level.sinks[i] = sinks;
+            level.driving[i] = Some(net);
+        }
+        t.topology.push(level.clone());
+        let mut log = Log::default();
+        assert_eq!(t.connect_leaf_sinks(&mut log), Ok(3));
+        assert_eq!(t.clock.subnets[n0].insts, [InstRef::Sink(0), InstRef::Sink(1)]);
+        assert_eq!(t.clock.subnets[n1].insts, [InstRef::Sink(2)]);
+        assert_eq!(t.check_every_sink_connected(&mut log), Ok(()));
+        // A third appearance of the shared location has no sink left.
+        level.sinks[1].push(s);
+        t.topology = vec![level];
+        let mut log = Log::default();
+        assert_eq!(t.connect_leaf_sinks(&mut log), Err(Stop::Error { tool: "CTS", id: 80 }));
+    }
+
+    /// Rule (`preSinkClustering`, OpenROAD #12351): a cluster takes each member by its index in
+    /// the instances parallel to the points, not by looking its location up, so two sinks on one
+    /// point are both clustered, once each.
+    #[test]
+    fn clustering_takes_each_sink_by_its_index() {
+        let mut lut = Lut::default();
+        let mut o = test_options();
+        o.sink_clustering = true;
+        o.sink_clustering_size = 10;
+        o.sink_clustering_size_set = true;
+        o.max_diameter_set = true;
+        o.obstruction_aware = false;
+        let d = HDesign { core: (0, 0, 100_000, 100_000), blockages: Vec::new(), master_size: HashMap::new() };
+        let mut clock = Clock::new("clk");
+        for i in 0..220 {
+            clock.sinks.push(sink(&format!("s{i}"), 1000 + 400 * (i % 15), 1000 + 400 * (i / 15)));
+        }
+        clock.sinks.push(sink("s7_twin", 1000 + 400 * 7, 1000));
+        let n = clock.sinks.len();
+        let mut t = HTree::new(&o, &d, &mut lut, clock, TreeType::Regular);
+        t.wire_segment_unit = 10;
+        let (pts, insts) = t.init_top_level_sinks();
+        t.pre_sink_clustering(&mut Log::default(), &pts, &insts, 200.0, 10, false).unwrap();
+        assert!(t.clock.subnets.len() > 1, "the sinks were clustered");
+        let mut seen = vec![0; n];
+        for net in &t.clock.subnets {
+            for r in &net.insts[1..] {
+                if let InstRef::Sink(i) = r {
+                    seen[*i] += 1;
+                }
+            }
+        }
+        assert_eq!(seen, vec![1; n], "every sink in exactly one cluster, the twins included");
+    }
+
+    /// Rule (`createClockSubNets`, OpenROAD #12351): after the subnets are made, a sink in none of
+    /// them is CTS-0138, naming the count, the clock's sink count and net, and the first such sink
+    /// in the clock's sink order.
+    #[test]
+    fn a_sink_in_no_subnet_is_an_error() {
+        let mut lut = Lut::default();
+        let o = test_options();
+        let d = HDesign { core: (0, 0, 1000, 1000), blockages: Vec::new(), master_size: HashMap::new() };
+        let mut clock = Clock::new("clk");
+        clock.sinks.extend([sink("a", 100, 200), sink("b", 300, 400), sink("c", 500, 600)]);
+        let mut t = HTree::new(&o, &d, &mut lut, clock, TreeType::Regular);
+        let n = t.clock.add_sub_net("n");
+        t.clock.subnets[n].insts.push(InstRef::Sink(0));
+        let mut log = Log::default();
+        assert_eq!(t.check_every_sink_connected(&mut log), Err(Stop::Error { tool: "CTS", id: 138 }));
+        assert_eq!(log.lines(), ["[ERROR CTS-0138] 2 of the 3 sinks of clock net clk are not in the clock tree, b among them."]);
+    }
+
+    /// Rule (`initSecondLevelSinks`, OpenROAD #12351): a clustered location that holds no sink
+    /// stops with CTS-0079, naming the location.
+    #[test]
+    fn a_clustered_location_with_no_sink_is_cts_0079() {
+        let mut lut = Lut::default();
+        let o = test_options();
+        let d = HDesign { core: (0, 0, 1000, 1000), blockages: Vec::new(), master_size: HashMap::new() };
+        let mut t = HTree::new(&o, &d, &mut lut, Clock::new("clk"), TreeType::Regular);
+        t.top_level_sinks_clustered = vec![(1.5, 2.0)];
+        let mut log = Log::default();
+        assert_eq!(t.init_second_level_sinks(&mut log).err(), Some(Stop::Error { tool: "CTS", id: 79 }));
+        assert_eq!(log.lines(), ["[ERROR CTS-0079] No sink at clustered location [(1.500, 2.000)]."]);
     }
 
     fn test_options() -> HOptions {
