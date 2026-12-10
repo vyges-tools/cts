@@ -24,10 +24,10 @@ vyges-stt = { git = "https://github.com/vyges-tools/stt.git", branch = "main" }
 # events trail).
 vyges-events = { git = "https://github.com/vyges-tools/events.git", branch = "main", default-features = false }
 vyges-opendb = { git = "https://github.com/vyges-tools/opendb.git", branch = "repin-b6cfa691", optional = true }
-vyges-est = { git = "https://github.com/vyges-tools/est.git", branch = "main", features = ["odb"], optional = true }
+vyges-est = { git = "https://github.com/vyges-tools/est.git", branch = "repin-b6cfa691", features = ["odb"], optional = true }
 vyges-loom = { git = "https://github.com/vyges-tools/loom.git", branch = "repin-b6cfa691", optional = true }
 # The resizer's buffers and max wire length (cloning's threshold).
-vyges-rsz = { git = "https://github.com/vyges-tools/rsz.git", branch = "main", optional = true }
+vyges-rsz = { git = "https://github.com/vyges-tools/rsz.git", branch = "repin-b6cfa691", optional = true }
 # The timer adapter (the netlist the timer reads from the database): the latency balancer's clock
 # arrivals on the written trees.
 vyges-grt = { git = "https://github.com/vyges-tools/grt.git", branch = "repin-b6cfa691", default-features = false, features = ["odb"], optional = true }
