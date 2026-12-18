@@ -87,6 +87,48 @@ pub trait ClockDesign {
     /// it, a `TIMING` buffer of the root master named `top_buffer` at the new net's terminal
     /// bounding-box centre, driven from `net`. Returns the new net's name.
     fn fork_register_net(&mut self, net: &str, sinks: &[ITerm], root_buffer: &str, top_buffer: &str) -> Res<String>;
+
+    // ---- the clock gate sinks (OpenROAD #12261; `clock_gate_sinks`) ----
+    /// `dbInst::isDoNotTouch` / `dbNet::isDoNotTouch`.
+    fn inst_is_do_not_touch(&self, inst: &str) -> bool;
+    fn net_is_do_not_touch(&self, net: &str) -> bool;
+    /// `dbInst::getLocation` (the origin).
+    fn inst_location(&self, inst: &str) -> (i32, i32);
+    /// `dbInst::getFirstOutput`: the first non-supply OUTPUT terminal.
+    fn inst_first_output(&self, inst: &str) -> Option<ITerm>;
+    /// `computeITermPosition`: the mean of the terminal's non-via shape centres (integer
+    /// arithmetic; (0, 0) without shapes).
+    fn iterm_position(&self, t: &ITerm) -> (i32, i32);
+    /// `Resizer::equivCells(cell)`: the cell's equivalence class, in the resizer's order; empty
+    /// when it has none.
+    fn equiv_cells(&self, master: &str) -> Res<Vec<String>>;
+    /// A master of that name exists (`staToDb(cell)` not null).
+    fn has_master_named(&self, name: &str) -> bool;
+    /// The resizer's `dontUse` (its own list, `set_dont_use`; not the liberty's `dont_use`).
+    fn resizer_dont_use_cell(&self, cell: &str) -> bool;
+    /// `dbMaster::getSite` name, `getArea`, and the VT key (the sorted IMPLANT obstruction layers
+    /// `cellVTType` hashes).
+    fn master_site(&self, master: &str) -> String;
+    fn master_area(&self, master: &str) -> i64;
+    fn master_vt(&self, master: &str) -> Vec<String>;
+    /// `network_->name(inst)`: the instance's name inside its module (the full name in a flat
+    /// design).
+    fn inst_local_name(&self, inst: &str) -> String;
+    /// A CLOCK net named from `base` by odb's `makeNewNetName(owner's module, base, uniquify)`;
+    /// its name.
+    fn make_net_beside(&mut self, owner: &str, base: &str, uniquify: &str) -> Res<String>;
+    /// odb's `makeNewInstName(owner's module, base, uniquify)` (advancing its counter).
+    fn new_inst_name_beside(&mut self, owner: &str, base: &str, uniquify: &str) -> Res<String>;
+    /// `dbInst::create(gate's master, name, gate's module)`, `TIMING`, then `connectClone`: in
+    /// the clone's terminal order, each input on the gate's flat net (and its module net, when it
+    /// has a flat one), each output on `net`.
+    fn make_split_gate(&mut self, gate: &str, name: &str, net: &str) -> Res<()>;
+    /// `moveSinkToClone`: the sink off its nets, onto the clone's output net; through the
+    /// hierarchy too (`hierarchicalConnect`, named after that net) when the sink is in another
+    /// module than the clone.
+    fn move_sink_to_clone(&mut self, sink: &ITerm, clone: &str) -> Res<()>;
+    /// `Resizer::replaceCell(inst, cell, false)`: whether the master changed.
+    fn replace_cell(&mut self, inst: &str, master: &str) -> Res<bool>;
 }
 
 /// What discovery reads from the options and the buffer selection.
@@ -100,6 +142,8 @@ pub struct Setup<'a> {
     /// `CtsOptions::getMaxWl` (DBU): the max wire length when the resizer found one, else 0 — or
     /// why it could not be computed (read only by cloning).
     pub max_wl: Res<i32>,
+    /// What the clock gate sinks read (OpenROAD #12261).
+    pub gate: crate::clock_gate_sinks::GateSetup,
 }
 
 /// One clock tree to build (`TreeBuilder`): what slice 1 knows of it.
@@ -129,6 +173,11 @@ pub struct Found {
     pub sta_clock_nets: HashSet<String>,
     /// `regTreeRootBufIndex_`.
     pub reg_tree_root_buf_index: usize,
+    /// `clockGateSinks_` (OpenROAD #12261): the gates made sinks of their parent tree. Read by
+    /// membership, and iterated only to count (CTS-0232).
+    pub clock_gate_sinks: BTreeSet<String>,
+    /// `clockRootNets_`: every root net found (a gate driving one is never a sink).
+    pub clock_root_nets: HashSet<String>,
 }
 
 fn port_of<'a>(cell: &'a Cell, name: &str) -> Option<&'a vyges_sta::liberty::Port> {
@@ -163,7 +212,7 @@ fn has_insertion_delay(d: &dyn ClockDesign, s: &Setup, t: &ITerm) -> Res<bool> {
 }
 
 /// `Sdc::isLeafPinClock`: the pin is some clock's source.
-fn is_leaf_pin_clock(clocks: &[SdcClock], p: &Pin) -> bool {
+pub(crate) fn is_leaf_pin_clock(clocks: &[SdcClock], p: &Pin) -> bool {
     clocks.iter().any(|c| c.leaf_pins.contains(p))
 }
 
@@ -273,7 +322,7 @@ pub fn find_clock_roots(d: &dyn ClockDesign, log: &mut Log, s: &Setup, clk: &Sdc
 
 /// `getSingleOutput(inst, input)`: the instance's first output terminal (other than the input)
 /// whose net is a clock net.
-fn get_single_output(d: &dyn ClockDesign, f: &Found, t: &ITerm) -> Option<ITerm> {
+pub(crate) fn get_single_output(d: &dyn ClockDesign, f: &Found, t: &ITerm) -> Option<ITerm> {
     d.inst_iterms(&t.0).into_iter().find(|o| o != t && d.iterm_is_output_signal(o, true) && d.iterm_net(o).is_some_and(|n| f.sta_clock_nets.contains(&n)))
 }
 
@@ -350,6 +399,8 @@ pub fn populate_triton_cts(d: &mut dyn ClockDesign, log: &mut Log, s: &Setup, mo
     // Every instance's location, so a clone never lands on one (mapLocationToSink_ keys).
     let mut occupied: BTreeSet<(i32, i32)> = d.inst_locations().into_iter().collect();
     let mut clone_visited: HashSet<String> = HashSet::new();
+    f.clock_root_nets = info.iter().flat_map(|(n, _)| n.iter().flatten().cloned()).collect();
+    let mut counts = crate::clock_gate_sinks::SplitCounts::default();
     // ⛔ **Every root net is cloned BEFORE any is discovered** (OpenROAD #12261, in the f11b4276
     // pin): `populateTritonCTS` runs `cloneClockGaters` (then, with sink clustering, the clock
     // gate split) over all of them in a pass of its own, and only then the CTS-0007 / CTS-0095
@@ -358,8 +409,19 @@ pub fn populate_triton_cts(d: &mut dyn ClockDesign, log: &mut Log, s: &Setup, mo
     for (nets, _) in &info {
         for net in nets.iter().flatten() {
             clone_clock_gaters(d, log, s, &mut f, net, &mut occupied, &mut clone_visited)?;
+            // OpenROAD #12261: with sink clustering, each root net's clock gates split into sink
+            // clusters right after its cloning (a visited set of its own per root net).
+            if s.gate.sink_clustering {
+                let mut split_visited: HashSet<String> = HashSet::new();
+                crate::clock_gate_sinks::split_clock_gates_to_clusters(d, s, clocks, &mut f, net, &mut occupied, &mut split_visited, &mut counts)?;
+            }
         }
     }
+    if counts.gates > 0 {
+        log.info("CTS", 233, format!("Split {} clock gates into {} copies, one per sink cluster.", counts.gates, counts.gates + counts.clones));
+    }
+    // Sink clustering reads the gates' clock pin caps.
+    crate::clock_gate_sinks::resize_clock_gate_sinks(d, log, s, &f)?;
     for (nets, clk_name) in &info {
         for net in nets {
             let Some(net) = net else {
@@ -608,7 +670,8 @@ pub fn init_one_clock_tree(d: &mut dyn ClockDesign, log: &mut Log, s: &Setup, cl
     f.visited.insert(net.to_string());
     let driver = d.net_first_output(net);
     for t in d.net_iterms(net) {
-        if Some(&t) == driver.as_ref() || !d.iterm_is_input_signal(&t, true) || is_sink(d, &t) {
+        // A clock gate sink is a sink of this tree, not the root of one (OpenROAD #12261).
+        if Some(&t) == driver.as_ref() || !d.iterm_is_input_signal(&t, true) || is_sink(d, &t) || f.clock_gate_sinks.contains(&t.0) {
             continue;
         }
         let Some(out) = get_single_output(d, f, &t) else { continue };
@@ -628,7 +691,7 @@ pub fn init_one_clock_tree(d: &mut dyn ClockDesign, log: &mut Log, s: &Setup, cl
 /// `separateMacroRegSinks`: the placed input sinks split into those with insertion delay (macros,
 /// non-sinks, inverters that drive a macro) and registers; `None` when the net already has a
 /// clock buffer (CTS-0105 / CTS-0110).
-fn separate_macro_reg_sinks(d: &dyn ClockDesign, log: &mut Log, s: &Setup, net: &str) -> Res<Option<(Vec<ITerm>, Vec<ITerm>)>> {
+fn separate_macro_reg_sinks(d: &dyn ClockDesign, log: &mut Log, s: &Setup, gate_sinks: &BTreeSet<String>, net: &str) -> Res<Option<(Vec<ITerm>, Vec<ITerm>)>> {
     let mut masters: HashSet<&str> = s.buffer_list.iter().map(String::as_str).collect();
     masters.insert(s.root_buffer);
     let (mut regs, mut macros) = (Vec::new(), Vec::new());
@@ -645,7 +708,8 @@ fn separate_macro_reg_sinks(d: &dyn ClockDesign, log: &mut Log, s: &Setup, net: 
             continue;
         }
         if d.iterm_is_input_signal(&t, true) && d.inst_is_placed(inst) {
-            let mut non_sink_macro = !is_sink(d, &t);
+            // A clock gate sink is a register sink (OpenROAD #12261).
+            let mut non_sink_macro = !is_sink(d, &t) && !gate_sinks.contains(inst);
             if let Some(cell) = d.liberty_cell(&d.inst_master(inst)) {
                 if cell.is_inverter() {
                     let out = d.inst_iterms(inst).into_iter().find(|o| d.iterm_is_output_signal(o, true));
@@ -729,7 +793,7 @@ fn init_clock(d: &mut dyn ClockDesign, log: &mut Log, s: &Setup, f: &mut Found, 
         log.info("CTS", 122, format!("Clock net \"{net}\" is skipped for CTS because it is not connected to any output instance pin or input block terminal."));
         return Ok(None);
     }
-    let Some((regs, macros)) = separate_macro_reg_sinks(d, log, s, net)? else { return Ok(None) };
+    let Some((regs, macros)) = separate_macro_reg_sinks(d, log, s, &f.clock_gate_sinks, net)? else { return Ok(None) };
     if !s.insertion_delay || macros.is_empty() || regs.is_empty() {
         let sinks: Vec<String> = d.net_iterms(net).iter().filter(|t| d.iterm_is_input_signal(t, true) && d.inst_is_placed(&t.0)).map(sink_name).collect();
         if sinks.len() < 2 {

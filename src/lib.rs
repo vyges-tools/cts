@@ -15,11 +15,13 @@
 extern crate self as vyges_cts;
 
 pub mod buffers;
+pub mod clock_gate_sinks;
 pub mod clustering;
 pub mod discovery;
 pub mod htree;
 pub mod latency;
 pub mod lemon;
+pub mod libcxx;
 pub mod log;
 pub mod options;
 pub mod run;

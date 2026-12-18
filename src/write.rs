@@ -15,8 +15,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub trait TreeDb: ClockDesign {
     /// `dbITerm::getIoType` (`INPUT`, `OUTPUT`, `INOUT`, `FEEDTHRU`).
     fn iterm_io_type(&self, t: &ITerm) -> String;
-    /// `dbInst::getFirstOutput`: the first non-supply OUTPUT terminal.
-    fn inst_first_output(&self, inst: &str) -> Option<ITerm>;
     fn net_sig_type(&self, net: &str) -> String;
     /// `getITermCount`.
     fn net_iterm_count(&self, net: &str) -> u32;
@@ -40,8 +38,6 @@ pub trait TreeDb: ClockDesign {
     fn set_net_clock(&mut self, net: &str) -> Res<()>;
     fn destroy_net(&mut self, net: &str) -> Res<()>;
     fn destroy_inst(&mut self, inst: &str) -> Res<()>;
-    /// The resizer's `dontUse` (its own list, `set_dont_use`).
-    fn resizer_dont_use_cell(&self, cell: &str) -> bool;
     /// `dbITerm::getAvgXY`, and the messages the database logged while answering (a pin it
     /// cannot place warns), in order.
     fn iterm_avg_xy_logged(&mut self, t: &ITerm) -> (Option<(i32, i32)>, Vec<String>);
@@ -413,7 +409,7 @@ fn branch_buffer_count(d: &dyn TreeDb, clock: &Clock, b: usize, counter: i32) ->
 }
 
 /// `LibertyPort::capacitance()`: the larger of the rise and fall max capacitances.
-fn port_cap(p: &vyges_sta::liberty::Port) -> f32 {
+pub(crate) fn port_cap(p: &vyges_sta::liberty::Port) -> f32 {
     p.capacitance[vyges_sta::liberty::RISE][vyges_sta::liberty::MAX].max(p.capacitance[vyges_sta::liberty::FALL][vyges_sta::liberty::MAX])
 }
 
@@ -614,7 +610,7 @@ fn insert_dummy_cell(log: &mut Log, d: &mut dyn TreeDb, w: &mut Writer, o: &WOpt
     // so it joins the buffer's output net there; before the pin it was made in the top module.
     let loaded = t.clock.buffers[b].name.clone();
     d.create_placed_inst_beside(&best.cell, &name, x, y, &loaded)?;
-    t.clock.buffers.push(crate::htree::ClockInst { name: format!("{name}_{}", t.clock.name), master: best.cell.clone(), x, y, insertion_delay: 0.0, input_cap: 0.0 });
+    t.clock.buffers.push(crate::htree::ClockInst { name: format!("{name}_{}", t.clock.name), master: best.cell.clone(), x, y, insertion_delay: 0.0, input_cap: 0.0, clock_gate_sink: false });
     let dummy = t.clock.buffers.len() - 1;
     log.debug("CTS", "dummy load", 1, || format!("  placed dummy instance {name} at ( {x} {y} )"));
     // `connectDummyCell`.

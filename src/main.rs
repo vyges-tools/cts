@@ -126,6 +126,9 @@ struct CliDesign {
     /// `dbNet` ids by name (the block's net order), read from the database when first asked after
     /// a [`CliDesign::refresh`] ([`CliDesign::net_ids`]), not at every refresh.
     net_ids: std::cell::OnceCell<HashMap<String, u32>>,
+    /// The resizer's equivalence classes (`makeEquivCells`), made when first asked after the
+    /// last library read (the clock gate sinks ask them for every candidate gate).
+    equiv: std::cell::OnceCell<vyges_rsz::sizing::EquivCells>,
     bterms: HashSet<String>,
     /// The SDC has `set_max_fanout` on something other than the design (not modelled).
     sdc_max_fanout: bool,
@@ -152,7 +155,7 @@ struct CliDesign {
 
 impl CliDesign {
     fn empty() -> CliDesign {
-        CliDesign { db: Db::new(), libs: Vec::new(), lib_paths: Vec::new(), scenes: Vec::new(), cmd_scene: None, scene_cmds: Vec::new(), rc: vyges_est::rc::Rc::new(), tech: String::new(), clocks: Vec::new(), modes: Vec::new(), cur_mode: None, dont_use: BTreeSet::new(), set_dont_use: BTreeSet::new(), routing_alpha_set: false, clock_pattern: Default::default(), masters: HashSet::new(), net_ids: std::cell::OnceCell::from(HashMap::new()), bterms: HashSet::new(), sdc_max_fanout: false, default_fanout: FanoutLimits::default(), mode_fanout: Vec::new(), liberty: vyges_est::liberty::LibertyClocks::default(), sdc: None, clock_arrivals: None, held_timing: None, constant_check: None }
+        CliDesign { db: Db::new(), libs: Vec::new(), lib_paths: Vec::new(), scenes: Vec::new(), cmd_scene: None, scene_cmds: Vec::new(), rc: vyges_est::rc::Rc::new(), tech: String::new(), clocks: Vec::new(), modes: Vec::new(), cur_mode: None, dont_use: BTreeSet::new(), set_dont_use: BTreeSet::new(), routing_alpha_set: false, clock_pattern: Default::default(), masters: HashSet::new(), net_ids: std::cell::OnceCell::from(HashMap::new()), equiv: std::cell::OnceCell::new(), bterms: HashSet::new(), sdc_max_fanout: false, default_fanout: FanoutLimits::default(), mode_fanout: Vec::new(), liberty: vyges_est::liberty::LibertyClocks::default(), sdc: None, clock_arrivals: None, held_timing: None, constant_check: None }
     }
 
     /// `define_scene name [-mode m] -liberty {libs}`: a scene of libraries already read, named by
@@ -438,6 +441,124 @@ impl ClockDesign for CliDesign {
         self.db.set_inst_location(inst, at.0, at.1).map_err(e)?;
         self.db.inst_set_placement_status(inst, "PLACED").map_err(e)
     }
+    fn inst_is_do_not_touch(&self, inst: &str) -> bool {
+        self.db.inst_is_do_not_touch(inst)
+    }
+    fn net_is_do_not_touch(&self, net: &str) -> bool {
+        self.db.net_is_do_not_touch(net)
+    }
+    fn inst_location(&self, inst: &str) -> (i32, i32) {
+        self.db.inst_location(inst)
+    }
+    fn inst_first_output(&self, inst: &str) -> Option<ITerm> {
+        // odb names the terminal `inst/pin`.
+        some(self.db.inst_get_first_output(inst)).map(|n| (inst.to_string(), n.strip_prefix(&format!("{inst}/")).map(String::from).unwrap_or(n)))
+    }
+    fn iterm_position(&self, t: &ITerm) -> (i32, i32) {
+        // `computeITermPosition`: the mean of the non-via shape centres, in int.
+        let (mut x, mut y, mut n) = (0i32, 0i32, 0i32);
+        for (x0, y0, x1, y1) in self.db.iterm_shape_boxes(&t.0, &t.1) {
+            x += x0 + (x1 - x0) / 2;
+            y += y0 + (y1 - y0) / 2;
+            n += 1;
+        }
+        if n > 0 {
+            (x / n, y / n)
+        } else {
+            (0, 0)
+        }
+    }
+    fn equiv_cells(&self, master: &str) -> Res<Vec<String>> {
+        let eq = self.equiv.get_or_init(|| vyges_rsz::sizing::make_equiv_cells(&self.rsz_libs()));
+        if eq.undecided.contains(master) {
+            return vyges_cts::log::refuse(format!("{master}: its equivalent cells need a sequential, statetable or timing-arc comparison, which is not modelled"));
+        }
+        Ok(eq.class_of.get(master).map_or_else(Vec::new, |&k| eq.classes[k].clone()))
+    }
+    fn has_master_named(&self, name: &str) -> bool {
+        self.masters.contains(name)
+    }
+    fn resizer_dont_use_cell(&self, cell: &str) -> bool {
+        self.dont_use.contains(cell)
+    }
+    fn master_site(&self, master: &str) -> String {
+        self.db.master_get_site(master)
+    }
+    fn master_area(&self, master: &str) -> i64 {
+        self.db.master_get_area(master)
+    }
+    fn master_vt(&self, master: &str) -> Vec<String> {
+        // `cellVTType`'s key: the master's IMPLANT obstruction layers, sorted, each once.
+        let mut l: Vec<String> = Vec::new();
+        for (layer, ..) in self.db.master_obstruction_boxes(master).unwrap_or_default() {
+            let lname = self.db.layer_name_by_number(layer);
+            if self.db.layer_get_type(&lname).unwrap_or_default().eq_ignore_ascii_case("IMPLANT") {
+                l.push(lname);
+            }
+        }
+        l.sort();
+        l.dedup();
+        l
+    }
+    fn inst_local_name(&self, inst: &str) -> String {
+        if !self.db.has_hierarchy() {
+            return inst.to_string();
+        }
+        // `dbNetwork::name`: the full name less its module's path; else less any parent prefix.
+        let prefix = self.db.module_get_hierarchical_name(&self.db.inst_get_module(inst));
+        match inst.strip_prefix(&format!("{prefix}/")) {
+            Some(local) if !prefix.is_empty() => local.to_string(),
+            _ if self.db.module_get_mod_inst(&self.db.inst_get_module(inst)).is_empty() => inst.to_string(),
+            _ => inst.rsplit_once('/').map_or(inst, |(_, l)| l).to_string(),
+        }
+    }
+    fn make_net_beside(&mut self, owner: &str, base: &str, uniquify: &str) -> Res<String> {
+        let e = |e: vyges_opendb::Error| Stop::Refused(format!("net {base}: {e}"));
+        let name = self.db.make_new_net_name_beside(owner, base, uniquify).map_err(e)?;
+        self.db.create_net(&name).map_err(e)?;
+        self.db.net_set_sig_type(&name, "CLOCK").map_err(e)?;
+        self.refresh();
+        Ok(name)
+    }
+    fn new_inst_name_beside(&mut self, owner: &str, base: &str, uniquify: &str) -> Res<String> {
+        self.db.make_new_inst_name_beside(owner, base, uniquify).map_err(|e| Stop::Refused(format!("instance {base}: {e}")))
+    }
+    fn make_split_gate(&mut self, gate: &str, name: &str, net: &str) -> Res<()> {
+        let e = |e: vyges_opendb::Error| Stop::Refused(format!("clone {name}: {e}"));
+        let master = self.db.inst_get_master(gate);
+        self.db.create_inst_beside(&master, name, gate).map_err(e)?;
+        self.db.inst_set_source_type(name, "TIMING").map_err(e)?;
+        for t in self.inst_iterms(name) {
+            if self.iterm_is_input_signal(&t, true) {
+                if let Some(n) = some(self.db.iterm_get_net(gate, &t.1)) {
+                    self.db.connect(&t.0, &t.1, &n).map_err(e)?;
+                    self.db.connect_mod_net_of(&t.0, &t.1, gate, &t.1).map_err(e)?;
+                }
+            } else if self.iterm_is_output_signal(&t, true) {
+                self.db.connect(&t.0, &t.1, net).map_err(e)?;
+            }
+        }
+        self.refresh();
+        Ok(())
+    }
+    fn move_sink_to_clone(&mut self, sink: &ITerm, clone: &str) -> Res<()> {
+        let e = |e: vyges_opendb::Error| Stop::Refused(format!("{}/{}: {e}", sink.0, sink.1));
+        let out = self.inst_first_output(clone).ok_or_else(|| Stop::Refused(format!("{clone}: no output")))?;
+        let net = some(self.db.iterm_get_net(&out.0, &out.1)).ok_or_else(|| Stop::Refused(format!("{clone}: output on no net")))?;
+        self.db.disconnect(&sink.0, &sink.1).map_err(e)?;
+        self.db.connect(&sink.0, &sink.1, &net).map_err(e)?;
+        if !self.db.same_owning_module(&sink.0, clone).map_err(e)? {
+            self.net_ids_mut();
+            self.db.hierarchical_connect(&out.0, &out.1, &sink.0, &sink.1, &net).map_err(e)?;
+        }
+        self.refresh();
+        Ok(())
+    }
+    fn replace_cell(&mut self, inst: &str, master: &str) -> Res<bool> {
+        let changed = self.db.swap_master(inst, master).map_err(|e| Stop::Refused(format!("{inst}: {e}")))?;
+        self.refresh();
+        Ok(changed)
+    }
     fn fork_register_net(&mut self, net: &str, sinks: &[ITerm], root_buffer: &str, top_buffer: &str) -> Res<String> {
         // The reference asks each net's driver module and makes the buffer in their common one, but
         // the new net has no driver yet, so its module is the top, and a null target is the top
@@ -472,10 +593,6 @@ impl ClockDesign for CliDesign {
 impl vyges_cts::write::TreeDb for CliDesign {
     fn iterm_io_type(&self, t: &ITerm) -> String {
         self.db.iterm_get_io_type(&t.0, &t.1)
-    }
-    fn inst_first_output(&self, inst: &str) -> Option<ITerm> {
-        // odb names the terminal `inst/pin`.
-        some(self.db.inst_get_first_output(inst)).map(|n| (inst.to_string(), n.strip_prefix(&format!("{inst}/")).map(String::from).unwrap_or(n)))
     }
     fn net_sig_type(&self, net: &str) -> String {
         self.db.net_get_sig_type(net)
@@ -552,9 +669,6 @@ impl vyges_cts::write::TreeDb for CliDesign {
     }
     fn destroy_inst(&mut self, inst: &str) -> Res<()> {
         self.db.destroy_inst(inst).map_err(|e| Stop::Refused(format!("destroy {inst}: {e}")))
-    }
-    fn resizer_dont_use_cell(&self, cell: &str) -> bool {
-        self.dont_use.contains(cell)
     }
     fn iterm_avg_xy_logged(&mut self, t: &ITerm) -> (Option<(i32, i32)>, Vec<String>) {
         let (at, text) = self.db.with_captured_logs(|db| db.iterm_avg_xy(&t.0, &t.1));
@@ -1113,6 +1227,7 @@ fn run(job: &Value) -> Result<Value, String> {
                     let text = read_liberty_text(path).map_err(Stop::Refused)?;
                     d.liberty.read(&text).map_err(|e| Stop::Refused(format!("{path}: {e}")))?;
                     let group = vyges_sta::liberty_parse::parse(&text).map_err(|e| Stop::Refused(format!("{path}: {e}")))?;
+                    d.equiv = std::cell::OnceCell::new();
                     d.libs.push(Library::read(&group).map_err(|e| Stop::Refused(format!("{path}: {e} (not modelled)")))?);
                     d.lib_paths.push(path.clone());
                 }

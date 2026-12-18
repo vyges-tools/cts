@@ -177,7 +177,8 @@ pub fn run_triton_cts(o: &mut Options, log: &mut Log, d: &mut dyn Design) -> Res
 fn run_stages(o: &mut Options, log: &mut Log, d: &mut dyn Design) -> Res<Outcome> {
     let (root, sink, mut lut, char_setup, max_fanout, delay_buffers) = setup_characterization(o, log, d)?;
     find_clock_roots(o, log);
-    let found = populate_triton_cts(o, log, d, &root)?;
+    let gate = gate_setup(o, d, &sink, max_fanout)?;
+    let found = populate_triton_cts(o, log, d, &root, gate)?;
     if found.builders.is_empty() {
         log.warn("CTS", 82, "No valid clock nets in the design.");
         return Ok(Outcome::NoClockNets);
@@ -245,15 +246,10 @@ fn tree_options(o: &Options, d: &dyn Design, root: &str, sink: &str, char_setup:
     if root_max_fanout != 0 && 15 > root_max_fanout as u32 {
         max_fanout = root_max_fanout as u32;
     }
-    let mut size = get("-sink_clustering_size")?.map(|v| v as u32);
+    let size = sink_clustering_size(o, sink_max_fanout)?;
     let mut macro_size = get("-macro_clustering_size")?.map(|v| v as u32);
-    if sink_max_fanout != 0 {
-        // `limitSinkClusteringSizes` (sets the size, so it counts as given).
-        let limit = sink_max_fanout as u32;
-        size = Some(size.map_or(limit, |s| limit.min(s)));
-        if (sink_max_fanout as u32) < max_fanout {
-            max_fanout = sink_max_fanout as u32;
-        }
+    if sink_max_fanout != 0 && (sink_max_fanout as u32) < max_fanout {
+        max_fanout = sink_max_fanout as u32;
     }
     let _ = &mut macro_size;
     let diameter = get("-sink_clustering_max_diameter")?;
@@ -338,7 +334,7 @@ fn build_clock_trees(log: &mut Log, d: &dyn Design, ho: &mut crate::htree::HOpti
             let (inst, pin) = s.rsplit_once('/').ok_or_else(|| crate::log::Stop::Refused(format!("sink {s}: not inst/pin")))?;
             let (x, y) = iterm_position(d, inst, pin);
             let input_cap = crate::write::input_pin_cap(d, &(inst.to_string(), pin.to_string()));
-            clock.sinks.push(ClockInst { name: s.clone(), master: String::new(), x, y, insertion_delay: 0.0, input_cap });
+            clock.sinks.push(ClockInst { name: s.clone(), master: String::new(), x, y, insertion_delay: 0.0, input_cap, clock_gate_sink: found.clock_gate_sinks.contains(inst) });
         }
         // `initBlockages`: the tree (else root) buffer's size sets the merge margins.
         let buffer = ho.tree_buffer.clone().unwrap_or_else(|| ho.root_buffer.clone());
@@ -471,9 +467,34 @@ fn find_clock_roots(o: &Options, log: &mut Log) {
     }
 }
 
+/// `-sink_clustering_size`, then `limitSinkClusteringSizes` with the sink buffer's fanout limit
+/// (which sets the size, so it counts as given); `None` when neither gives one (30 by default).
+fn sink_clustering_size(o: &Options, sink_max_fanout: i32) -> Res<Option<u32>> {
+    let mut size = o.other.get("-sink_clustering_size").map(|v| options::num(v)).transpose()?.map(|v| v as u32);
+    if sink_max_fanout != 0 {
+        let limit = sink_max_fanout as u32;
+        size = Some(size.map_or(limit, |s| limit.min(s)));
+    }
+    Ok(size)
+}
+
+/// What the clock gate sinks read: the option values `populateTritonCTS` sees (after
+/// `setupCharacterization` limited the clustering size), the sink buffer, the clock wire cap.
+fn gate_setup(o: &Options, d: &dyn Design, sink: &str, limits: (i32, i32)) -> Res<crate::clock_gate_sinks::GateSetup> {
+    let diameter = o.other.get("-sink_clustering_max_diameter").map(|v| options::num(v)).transpose()?;
+    Ok(crate::clock_gate_sinks::GateSetup {
+        sink_clustering: o.other.get("sink_clustering").is_some_and(|v| v == "true"),
+        sink_clustering_size: sink_clustering_size(o, limits.1)?.unwrap_or(30),
+        max_diameter: diameter.unwrap_or(50.0),
+        dbu: d.dbu(),
+        sink_buffer: sink.to_string(),
+        wire_clk_cap: d.wire_clk_cap(),
+    })
+}
+
 /// `populateTritonCTS`.
-fn populate_triton_cts(o: &Options, log: &mut Log, d: &mut dyn Design, root: &str) -> Res<Found> {
-    let setup = Setup { clock_nets: &o.clock_nets, skip_nets: &o.skip_nets, insertion_delay: o.insertion_delay, buffer_list: &o.buffer_list, root_buffer: root, max_wl: o.max_wl.clone() };
+fn populate_triton_cts(o: &Options, log: &mut Log, d: &mut dyn Design, root: &str, gate: crate::clock_gate_sinks::GateSetup) -> Res<Found> {
+    let setup = Setup { clock_nets: &o.clock_nets, skip_nets: &o.skip_nets, insertion_delay: o.insertion_delay, buffer_list: &o.buffer_list, root_buffer: root, max_wl: o.max_wl.clone(), gate };
     let modes = d.sdc_modes();
     discovery::populate_triton_cts(d, log, &setup, &modes)
 }

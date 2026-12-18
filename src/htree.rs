@@ -125,6 +125,10 @@ pub struct ClockInst {
     pub insertion_delay: f64,
     /// The sink pin's liberty capacitance (0 for a buffer the tree adds).
     pub input_cap: f32,
+    /// `ClockInst::isClockGateSink` (OpenROAD #12261): a clock gate driving only its registers,
+    /// made a sink of this tree (`addBuilder` marks it); the H-tree drives it directly in place of
+    /// a leaf buffer.
+    pub clock_gate_sink: bool,
 }
 
 /// Which instance of the clock a subnet holds.
@@ -166,7 +170,7 @@ impl Clock {
     }
     /// `addClockBuffer`.
     fn add_clock_buffer(&mut self, name: &str, master: &str, x: i32, y: i32) -> usize {
-        self.buffers.push(ClockInst { name: format!("{name}_{}", self.name), master: master.into(), x, y, insertion_delay: 0.0, input_cap: 0.0 });
+        self.buffers.push(ClockInst { name: format!("{name}_{}", self.name), master: master.into(), x, y, insertion_delay: 0.0, input_cap: 0.0, clock_gate_sink: false });
         self.buffers.len() - 1
     }
     /// `addSubNet`.
@@ -661,7 +665,7 @@ impl<'a> HTree<'a> {
     /// sinks are the top level's. With it, the sinks are matched into clusters, each driven by a
     /// sink buffer at its centre, and the cluster buffers become the top level's sinks.
     #[allow(clippy::too_many_arguments)]
-    fn pre_sink_clustering(&mut self, log: &mut Log, points: &[(f32, f32)], insts: &[InstRef], max_diameter: f32, cluster_size: u32, second_level: bool) -> Res<()> {
+    fn pre_sink_clustering(&mut self, log: &mut Log, sinks: &[(f32, f32)], sink_insts: &[InstRef], max_diameter: f32, cluster_size: u32, second_level: bool) -> Res<()> {
         let (max_diameter_set, cluster_size_set, min_clustering) = if self.is_macro() {
             (self.o.macro_max_diameter_set, self.o.macro_sink_clustering_size_set, MIN_CLUSTERING_MACRO_SINKS)
         } else {
@@ -678,10 +682,27 @@ impl<'a> HTree<'a> {
                 }
             }
         }
-        if points.len() <= min_clustering || !self.o.sink_clustering {
-            self.top_level_sinks_clustered = points.to_vec();
+        if sinks.len() <= min_clustering || !self.o.sink_clustering {
+            self.top_level_sinks_clustered = sinks.to_vec();
             return Ok(());
         }
+        // `clusterSinks` (OpenROAD #12261): at the first level the tree drives a clock gate sink
+        // directly in place of a leaf buffer — its point is held out of the matching and appended
+        // after the cluster buffers. One point or none left to match: no clustering at all.
+        let (mut points_v, mut insts_v, mut gate_points) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, &p) in sinks.iter().enumerate() {
+            if !second_level && self.clock.inst(sink_insts[i]).clock_gate_sink {
+                gate_points.push(p);
+            } else {
+                points_v.push(p);
+                insts_v.push(sink_insts[i]);
+            }
+        }
+        if points_v.len() <= 1 {
+            self.top_level_sinks_clustered = sinks.to_vec();
+            return Ok(());
+        }
+        let (points, insts) = (points_v.as_slice(), insts_v.as_slice());
         let mut matching = crate::sink_clustering::SinkClustering::new(self.o.sink_buffer_input_cap, self.o.cap_per_dbu, self.o.db_units, max_diameter_set, cluster_size_set);
         for (i, &(x, y)) in points.iter().enumerate() {
             matching.add_point(f64::from(x), f64::from(y));
@@ -750,6 +771,7 @@ impl<'a> HTree<'a> {
             }
             cluster_count += 1;
         }
+        new_locations.extend(gate_points);
         self.top_level_sinks_clustered = new_locations;
         if cluster_count != 0 {
             self.tree_buf_levels += 1;
@@ -1893,11 +1915,11 @@ mod tests {
     fn sink_region_drops_one_percent_per_side() {
         let mut c = Clock::new("clk");
         for i in 0..200 {
-            c.sinks.push(ClockInst { name: format!("s{i}"), master: String::new(), x: i, y: 1000 - i, insertion_delay: 0.0, input_cap: 0.0 });
+            c.sinks.push(ClockInst { name: format!("s{i}"), master: String::new(), x: i, y: 1000 - i, insertion_delay: 0.0, input_cap: 0.0, clock_gate_sink: false });
         }
         assert_eq!(c.compute_sink_region(), (2, 803, 197, 998));
         let mut c = Clock::new("a/b");
-        c.sinks.push(ClockInst { name: "s".into(), master: String::new(), x: 5, y: 7, insertion_delay: 0.0, input_cap: 0.0 });
+        c.sinks.push(ClockInst { name: "s".into(), master: String::new(), x: 5, y: 7, insertion_delay: 0.0, input_cap: 0.0, clock_gate_sink: false });
         assert_eq!(c.compute_sink_region(), (5, 7, 5, 7));
         assert_eq!(c.name, "a\\/b", "a hierarchical net name is escaped");
     }
@@ -1939,7 +1961,7 @@ mod tests {
     }
 
     fn sink(name: &str, x: i32, y: i32) -> ClockInst {
-        ClockInst { name: name.into(), master: String::new(), x, y, insertion_delay: 0.0, input_cap: 0.0 }
+        ClockInst { name: name.into(), master: String::new(), x, y, insertion_delay: 0.0, input_cap: 0.0, clock_gate_sink: false }
     }
 
     /// Rule (`preSinkClustering`, OpenROAD #12351): the location map keeps EVERY sink at a
